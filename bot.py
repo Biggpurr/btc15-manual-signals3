@@ -218,13 +218,15 @@ def track_original_call(s):
             r.update(first_signal=signal,first_signal_time=now)
         c.execute('UPDATE original_calls SET original=?,original_time=?,original_estimate=?,last_direction=?,flips=?,first_signal=?,first_signal_time=? WHERE ticker=?',
                   (r['original'],r['original_time'],r['original_estimate'],r['last_direction'],r['flips'],r['first_signal'],r['first_signal_time'],market))
-        c.execute('DELETE FROM original_calls WHERE close<?',(now-86400*7,))
     s['original_call']={k:r[k] for k in ('original','original_time','original_estimate','flips','first_signal','first_signal_time')}
 
 def init_db():
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     with connect() as c:
         c.execute('CREATE TABLE IF NOT EXISTS original_calls (ticker TEXT PRIMARY KEY, close REAL NOT NULL, original TEXT, original_time REAL, original_estimate REAL, last_direction TEXT, flips INTEGER NOT NULL DEFAULT 0, first_signal TEXT, first_signal_time REAL)')
+        cols={r['name'] for r in c.execute('PRAGMA table_info(original_calls)')}
+        if 'result' not in cols: c.execute('ALTER TABLE original_calls ADD COLUMN result TEXT')
+        if 'settled_at' not in cols: c.execute('ALTER TABLE original_calls ADD COLUMN settled_at REAL')
         c.execute('CREATE TABLE IF NOT EXISTS paper (ticker TEXT PRIMARY KEY, side TEXT NOT NULL, entry REAL NOT NULL, fee REAL NOT NULL, opened REAL NOT NULL, close REAL NOT NULL, result TEXT, pnl REAL)')
 
 def record(s):
@@ -234,6 +236,53 @@ def record(s):
     with connect() as c:
         cur=c.execute('INSERT OR IGNORE INTO paper(ticker,side,entry,fee,opened,close) VALUES(?,?,?,?,?,?)',(s['market'],side,entry,FEE_BUFFER,time.time(),s['close']))
         return (True,'Paper observation saved.') if cur.rowcount else (False,'Already logged this market.')
+
+CALL_RESULT_LOCK=threading.Lock()
+CALL_RESULT_CACHE={}
+CALL_RESULT_LAST=0.0
+CALL_RETRY_AFTER={}
+
+def official_call_result(ticker):
+    # Shared, bounded cache; do not let public clients make arbitrary requests.
+    global CALL_RESULT_LAST
+    if not isinstance(ticker,str) or not re.fullmatch(r'KXBTC15M-[A-Z0-9-]{3,60}',ticker): return None
+    with CALL_RESULT_LOCK:
+        now=time.time()
+        if ticker in CALL_RESULT_CACHE: return CALL_RESULT_CACHE[ticker]
+        if now-CALL_RESULT_LAST<1: return None
+        CALL_RESULT_LAST=now
+    m=get(KALSHI+'/markets/'+quote(ticker,safe='')).get('market',{})
+    if m.get('ticker')!=ticker or m.get('status') not in ('finalized','settled'): return None
+    result=str(m.get('result','')).upper()
+    if result not in ('YES','NO'): return None
+    with CALL_RESULT_LOCK:
+        if len(CALL_RESULT_CACHE)>=4096: CALL_RESULT_CACHE.pop(next(iter(CALL_RESULT_CACHE)))
+        CALL_RESULT_CACHE[ticker]=result
+    return result
+
+def settle_original_calls():
+    now=time.time()
+    with connect() as c:
+        rows=c.execute('SELECT ticker FROM original_calls WHERE original IN (\'YES\',\'NO\') AND result IS NULL AND close<=? ORDER BY close',(now,)).fetchall()
+    # Rotate around not-yet-final results, so a stuck market cannot block newer ones.
+    eligible=[r['ticker'] for r in rows if CALL_RETRY_AFTER.get(r['ticker'],0)<=now][:12]
+    for ticker in eligible:
+        CALL_RETRY_AFTER[ticker]=time.time()+120
+        try:
+            result=official_call_result(ticker)
+            if result:
+                with connect() as c: c.execute('UPDATE original_calls SET result=?,settled_at=? WHERE ticker=? AND result IS NULL',(result,time.time(),ticker))
+                CALL_RETRY_AFTER.pop(ticker,None)
+        except Exception: pass
+        # Public API rate limit and shared query throttle.
+        time.sleep(1.1)
+
+def call_record_history():
+    with connect() as c:
+        rows=[dict(r) for r in c.execute('SELECT ticker,close,original,original_time,result FROM original_calls WHERE original IN (\'YES\',\'NO\') ORDER BY close DESC LIMIT 300')]
+        stats=dict(c.execute("SELECT count(*) AS total, coalesce(sum(CASE WHEN result=original THEN 1 ELSE 0 END),0) AS wins, coalesce(sum(CASE WHEN result IN ('YES','NO') AND result!=original THEN 1 ELSE 0 END),0) AS losses FROM original_calls WHERE original IN ('YES','NO')").fetchone())
+    stats['pending']=stats['total']-stats['wins']-stats['losses']
+    return rows,stats
 
 def settle():
     with connect() as c:
@@ -267,6 +316,8 @@ def worker():
             # Settlement runs separately so a slow endpoint cannot block new market snapshots.
             if not any(t.name=='paper-settlement' for t in threading.enumerate()):
                 threading.Thread(target=settle,name='paper-settlement',daemon=True).start()
+            if not any(t.name=='call-settlement' for t in threading.enumerate()):
+                threading.Thread(target=settle_original_calls,name='call-settlement',daemon=True).start()
             last_settle=time.time()
         time.sleep(max(1,POLL-(time.time()-start)))
 
@@ -283,13 +334,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=='/health': return self.send({'status':'ok'})
         if not self.authorized(): return
         if self.path=='/': return self.send(Path(__file__).with_name('index.html').read_bytes(),'text/html; charset=utf-8')
+        if self.path.startswith('/api/call-result/'):
+            ticker=self.path[len('/api/call-result/'):]
+            try: result=official_call_result(ticker)
+            except Exception: result=None
+            return self.send({'ticker':ticker,'result':result})
         if self.path=='/api/state':
             with LOCK: s=dict(STATE)
             if time.time()-s.get('quote_time',s.get('updated',0))>20 or s.get('close',0)-time.time()<=60:
                 s['signal']='WAIT'
                 if s.get('updated') and time.time()-s.get('quote_time',s['updated'])>20: s['reason']='Market quote stale; waiting for fresh data.'
                 elif s.get('close') and s['close']-time.time()<=60: s['reason']='Final minute or market expired; signals paused.'
-            s['history'],s['stats']=history(); return self.send(s)
+            s['history'],s['stats']=history()
+            s['call_history'],s['call_stats']=call_record_history(); return self.send(s)
         self.send({'error':'Not found'},status=404)
     def do_POST(self):
         if not self.authorized(): return
