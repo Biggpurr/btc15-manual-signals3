@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: btc15-manual-signals
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_PASSWORD
+        sync: false
+      - key: BOT_DB
+        value: /tmp/paper.sqlite3
