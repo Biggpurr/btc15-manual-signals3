@@ -62,7 +62,53 @@ def ema(values, n):
     for v in values[1:]: out=a*v+(1-a)*out
     return out
 
-def analyze(m, raw, tick, now):
+WHALE_MIN_USD = 50000  # per executed fill, not identified wallet
+FLOW_WINDOW = 60
+
+def trade_flow(rows, now):
+    """Coinbase reports maker side; invert it for aggressive flow."""
+    out={'status':'Unavailable','buy':None,'sell':None,'net':None,'count':0,'imbalance':None,'threshold':WHALE_MIN_USD,'window':FLOW_WINDOW}
+    if not isinstance(rows,list): return out
+    clean={}
+    for r in rows:
+        try:
+            t=ts(r['time']); p=num(r['price']); q=num(r['size']); side=r['side']; ident=int(r['trade_id'])
+            if p is not None and q is not None and p>0 and q>0 and side in ('buy','sell') and t<=now+2 and math.isfinite(p*q):
+                clean[ident]=(t,p*q,side)
+        except (KeyError,ValueError,TypeError,OverflowError): continue
+    if not clean: return out
+    times=[v[0] for v in clean.values()]
+    if max(times)<now-20: return out
+    recent=[v for v in clean.values() if now-FLOW_WINDOW<=v[0]<=now]
+    if not recent: return out
+    buys=sum(v[1] for v in recent if v[2]=='sell' and v[1]>=WHALE_MIN_USD)
+    sells=sum(v[1] for v in recent if v[2]=='buy' and v[1]>=WHALE_MIN_USD)
+    total=buys+sells
+    if not math.isfinite(total): return out
+    out.update(status='Complete' if min(times)<=now-FLOW_WINDOW else 'Partial sample',buy=round(buys,2),sell=round(sells,2),net=round(buys-sells,2),count=sum(v[1]>=WHALE_MIN_USD for v in recent),imbalance=(buys-sells)/total if total else 0)
+    return out
+
+def flip_assessment(p,strike,left,sigma,momentum,fast,slow,closes,fakeup,fakedown,flow):
+    if strike is None: return {'score':None,'level':'Unknown','side':None,'reasons':['Target unavailable']}
+    side=1 if p>=strike else -1
+    distance=abs(p-strike)/max(1,sigma*math.sqrt(max(left/60,.5)))
+    score=0; reasons=[]
+    if distance<.5: score+=45; reasons.append('Very close to target')
+    elif distance<1: score+=30; reasons.append('Within one volatility unit of target')
+    elif distance<2: score+=15; reasons.append('Target within recent volatility range')
+    if side*momentum < -sigma*.2: score+=20; reasons.append('Momentum against current side')
+    if side*(fast-slow)<0: score+=10; reasons.append('EMA trend against current side')
+    if (side==1 and fakeup) or (side==-1 and fakedown): score+=20; reasons.append('Adverse fakeout')
+    crosses=sum((a>=strike)!=(b>=strike) for a,b in zip(closes[-6:],closes[-5:]))
+    if crosses>=2: score+=15; reasons.append('Repeated target crossings')
+    if left<=300 and distance<1: score+=10; reasons.append('Late market near target')
+    if left<=60: score+=15; reasons.append('Settlement averaging window')
+    if flow and flow.get('status')=='Complete' and side*flow['imbalance']<=-.5 and abs(flow['net'])>=WHALE_MIN_USD:
+        score+=25; reasons.append('Large aggressive trades against current side')
+    score=min(100,score)
+    return {'score':score,'level':'HIGH' if score>=60 else 'MODERATE' if score>=30 else 'LOW','side':'YES' if side==1 else 'NO','reasons':reasons or ['No major reversal factors flagged']}
+
+def analyze(m, raw, tick, now, flow=None):
     # Coinbase data is a proxy, not Kalshi's official settlement index.
     p=num(tick.get('price'))
     if p is None or p<=0: raise ValueError('Missing BTC spot price')
@@ -96,6 +142,8 @@ def analyze(m, raw, tick, now):
          'close':ts(m['close_time']),'spot':p,'strike':strike,'yes_ask':yes_ask,'no_ask':no_ask,'yes_bid':yes_bid,'no_bid':no_bid,
          'support':support,'resistance':resistance,'trend':trend,'breakout':breakout,'reversal':'None flagged','probability':None,'strength':None,'edge':None,
          'candles':[[int(c[0]),c[4]] for c in candles[-30:]]+[[int(now),p]],'updated':now,'source':'Coinbase spot proxy / Kalshi quotes'}
+    out['flow']=flow if flow is not None else trade_flow(None,now)
+    out['flip']=flip_assessment(p,strike,left,sigma,momentum,fast,slow,closes,fakeup,fakedown,flow)
     if strike is None: return out
     if left<=300:
         if (p>strike and momentum< -sigma*.2) or (p<strike and momentum>sigma*.2) or fakeup or fakedown:
@@ -121,6 +169,9 @@ def analyze(m, raw, tick, now):
     elif edge<.08: out['reason']='Model advantage below 8¢ after assumed fees.'
     elif (side=='YES' and (prob<.65 or trend!='Bullish' or fakeup)) or (side=='NO' and (prob>.35 or trend!='Bearish' or fakedown)):
         out['reason']='Direction, strength or fakeout filter disagrees.'
+    elif flow is not None and flow.get('status')!='Complete': out['reason']='Large-trade feed incomplete or unavailable; waiting for coverage.'
+    elif out['flip']['level']=='HIGH': out['reason']='High flip risk; signal withheld.'
+    elif flow is not None and (1 if side=='YES' else -1)*flow['imbalance']<=-.5 and abs(flow['net'])>=WHALE_MIN_USD: out['reason']='Large aggressive trade flow opposes candidate signal.'
     elif out['reversal']!='None flagged': out['reason']='Reversal risk flagged.'
     else: out['signal']=side; out['reason']='Heuristic filters aligned; research signal only.'
     return out
@@ -130,11 +181,13 @@ def snapshot():
     m=select_market(get(KALSHI+'/markets',{'series_ticker':SERIES,'status':'open','limit':100}).get('markets',[]),time.time())
     if m is None: raise ValueError('No active BTC 15-minute market found')
     # Get recent candles and a fresh spot quote; market quote fetched first, total age capped.
-    raw=get(COINBASE+'/candles',{'granularity':60})
+    raw=get(COINBASE+'/candles',{'granularity':60,'start':dt.datetime.fromtimestamp(start-7200,dt.timezone.utc).isoformat(),'end':dt.datetime.fromtimestamp(start,dt.timezone.utc).isoformat()})
+    try: trades=get(COINBASE+'/trades',{'limit':1000})
+    except Exception: trades=None
     tick=get(COINBASE+'/ticker')
     now=time.time()
     if now-start>12 or ts(m['close_time'])<=now: raise ValueError('Data fetch slow or market expired')
-    s=analyze(m,raw,tick,now)
+    s=analyze(m,raw,tick,now,trade_flow(trades,now))
     s['quote_time']=start
     return s
 
