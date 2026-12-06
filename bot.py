@@ -150,6 +150,13 @@ def analyze(m, raw, tick, now, flow=None):
             out['reversal']='Watch: momentum / fakeout against current side'
         elif abs(p-strike)<sigma*math.sqrt(max(left/60,1)):
             out['reversal']='Watch: price near strike'
+    if left>60:
+        lean_horizon=max((left-30)/60,.5)
+        lean_drift=max(-sigma*.25,min(sigma*.25,momentum*.25))
+        lean_z=(p+lean_drift*lean_horizon-strike)/(sigma*math.sqrt(lean_horizon)+p*.00015)
+        lean_prob=max(.03,min(.97,.5*(1+math.erf(lean_z/math.sqrt(2)))))
+        out['directional_lean']='YES' if lean_prob>=.55 else 'NO' if lean_prob<=.45 else 'NEUTRAL'
+        out['lean_estimate']=round(lean_prob,4)
     if left<=60:
         out['reason']='Final 60 seconds: settlement-index averaging risk; signals paused.'; return out
     if left>720:
@@ -194,9 +201,30 @@ def snapshot():
 def connect():
     con=sqlite3.connect(DB,timeout=10); con.row_factory=sqlite3.Row; return con
 
+def track_original_call(s):
+    market=s.get('market'); now=s.get('updated',0); end=s.get('close',0)
+    if not market or not now or end<=now: return
+    lean=s.get('directional_lean') if end-now>60 else None
+    signal=s.get('signal')
+    with connect() as c:
+        c.execute('INSERT OR IGNORE INTO original_calls(ticker,close) VALUES(?,?)',(market,end))
+        r=dict(c.execute('SELECT * FROM original_calls WHERE ticker=?',(market,)).fetchone())
+        if lean in ('YES','NO'):
+            if r['original'] is None:
+                r.update(original=lean,original_time=now,original_estimate=s.get('lean_estimate'))
+            if r['last_direction'] and r['last_direction']!=lean: r['flips']+=1
+            r['last_direction']=lean
+        if signal in ('YES','NO') and end-now>60 and r['first_signal'] is None:
+            r.update(first_signal=signal,first_signal_time=now)
+        c.execute('UPDATE original_calls SET original=?,original_time=?,original_estimate=?,last_direction=?,flips=?,first_signal=?,first_signal_time=? WHERE ticker=?',
+                  (r['original'],r['original_time'],r['original_estimate'],r['last_direction'],r['flips'],r['first_signal'],r['first_signal_time'],market))
+        c.execute('DELETE FROM original_calls WHERE close<?',(now-86400*7,))
+    s['original_call']={k:r[k] for k in ('original','original_time','original_estimate','flips','first_signal','first_signal_time')}
+
 def init_db():
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     with connect() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS original_calls (ticker TEXT PRIMARY KEY, close REAL NOT NULL, original TEXT, original_time REAL, original_estimate REAL, last_direction TEXT, flips INTEGER NOT NULL DEFAULT 0, first_signal TEXT, first_signal_time REAL)')
         c.execute('CREATE TABLE IF NOT EXISTS paper (ticker TEXT PRIMARY KEY, side TEXT NOT NULL, entry REAL NOT NULL, fee REAL NOT NULL, opened REAL NOT NULL, close REAL NOT NULL, result TEXT, pnl REAL)')
 
 def record(s):
@@ -231,6 +259,8 @@ def worker():
         start=time.time()
         try: s=snapshot()
         except Exception as e: s={'signal':'WAIT','reason':'Data unavailable: '+str(e)[:180],'updated':0,'source':'No fresh data'}
+        try: track_original_call(s)
+        except Exception as e: s['original_call_error']='Tracking unavailable: '+str(e)[:100]
         with LOCK:
             STATE.clear(); STATE.update(s,mode='manual')
         if time.time()-last_settle>45:
